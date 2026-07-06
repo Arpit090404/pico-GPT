@@ -1,0 +1,42 @@
+[
+  {
+    "name": "tiny",
+    "d_model": 32,
+    "num_layers": 2,
+    "num_heads": 2,
+    "d_ff": 128,
+    "num_params": 27296,
+    "best_val_loss": 2.481712579727173,
+    "train_time_sec": 4.154425382614136
+  },
+  {
+    "name": "small",
+    "d_model": 64,
+    "num_layers": 4,
+    "num_heads": 4,
+    "d_ff": 256,
+    "num_params": 203200,
+    "best_val_loss": 2.2891550064086914,
+    "train_time_sec": 10.519576072692871
+  },
+  {
+    "name": "medium",
+    "d_model": 128,
+    "num_layers": 6,
+    "num_heads": 4,
+    "d_ff": 512,
+    "num_params": 1195136,
+    "best_val_loss": 2.205554962158203,
+    "train_time_sec": 23.951225519180298
+  },
+  {
+    "name": "large",
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "d_ff": 768,
+    "num_params": 2677440,
+    "best_val_loss": 2.1531620025634766,
+    "train_time_sec": 36.6029007434845
+  }
+]

@@ -1,0 +1,50 @@
+[
+  {
+    "name": "tiny",
+    "d_model": 32,
+    "num_layers": 2,
+    "num_heads": 2,
+    "d_ff": 128,
+    "num_params": 27296,
+    "max_steps": 59423,
+    "best_val_loss": 1.860271692276001,
+    "train_time_sec": 603.7541084289551,
+    "est_compute_flops": 4982815358976
+  },
+  {
+    "name": "small",
+    "d_model": 64,
+    "num_layers": 4,
+    "num_heads": 4,
+    "d_ff": 256,
+    "num_params": 203200,
+    "max_steps": 7938,
+    "best_val_loss": 1.8075697422027588,
+    "train_time_sec": 149.8044993877411,
+    "est_compute_flops": 4955140915200
+  },
+  {
+    "name": "medium",
+    "d_model": 128,
+    "num_layers": 6,
+    "num_heads": 4,
+    "d_ff": 512,
+    "num_params": 1195136,
+    "max_steps": 1345,
+    "best_val_loss": 2.0034382343292236,
+    "train_time_sec": 60.898192167282104,
+    "est_compute_flops": 4938110730240
+  },
+  {
+    "name": "large",
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "d_ff": 768,
+    "num_params": 2677440,
+    "max_steps": 600,
+    "best_val_loss": 2.210658550262451,
+    "train_time_sec": 1387.760440826416,
+    "est_compute_flops": 4935057408000
+  }
+]

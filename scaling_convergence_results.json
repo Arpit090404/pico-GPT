@@ -1,0 +1,54 @@
+[
+  {
+    "name": "tiny",
+    "d_model": 32,
+    "num_layers": 2,
+    "num_heads": 2,
+    "d_ff": 128,
+    "num_params": 27296,
+    "stopped_at_step": 3100,
+    "best_step": 2600,
+    "best_val_loss": 2.1683967113494873,
+    "stopped_reason": "early_stop (plateau)",
+    "train_time_sec": 24.49228072166443
+  },
+  {
+    "name": "small",
+    "d_model": 64,
+    "num_layers": 4,
+    "num_heads": 4,
+    "d_ff": 256,
+    "num_params": 203200,
+    "stopped_at_step": 2400,
+    "best_step": 1900,
+    "best_val_loss": 2.0157418251037598,
+    "stopped_reason": "early_stop (plateau)",
+    "train_time_sec": 46.06120014190674
+  },
+  {
+    "name": "medium",
+    "d_model": 128,
+    "num_layers": 6,
+    "num_heads": 4,
+    "d_ff": 512,
+    "num_params": 1195136,
+    "stopped_at_step": 2600,
+    "best_step": 2100,
+    "best_val_loss": 1.9527256488800049,
+    "stopped_reason": "early_stop (plateau)",
+    "train_time_sec": 111.30250263214111
+  },
+  {
+    "name": "large",
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "d_ff": 768,
+    "num_params": 2677440,
+    "stopped_at_step": 2500,
+    "best_step": 2000,
+    "best_val_loss": 1.9346122741699219,
+    "stopped_reason": "early_stop (plateau)",
+    "train_time_sec": 161.43836402893066
+  }
+]
