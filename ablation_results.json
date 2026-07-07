@@ -1,0 +1,10 @@
+[
+  {
+    "arch": "small",
+    "block_size": 32,
+    "num_params": 203200,
+    "best_val_loss": 1.812880277633667,
+    "best_step": 8000,
+    "total_time_sec": 139.76622819900513
+  }
+]
