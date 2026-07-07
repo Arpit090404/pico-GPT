@@ -1,68 +1,63 @@
 """
-Generate text from a saved checkpoint -- no training involved.
+08_generate_bpe.py -- same as 08_generate.py, but for a BPE-tokenized checkpoint.
 
-Usage:
-    python3 08_generate.py "prompt" [max_new_tokens] [temperature] [top_k] [top_p]
-
-    top_k / top_p: pass 0 to disable either. Examples:
-      python3 08_generate.py "ROMEO:" 150 0.8 40 0      # top-k=40 only
-      python3 08_generate.py "ROMEO:" 150 0.8 0 0.9     # top-p=0.9 only
-      python3 08_generate.py "ROMEO:" 150 0.8 0 0       # plain sampling (old behavior)
+CHANGES vs 08_generate.py:
+  - Reads architecture dims (d_model, num_heads, d_ff, num_layers, block_size)
+    FROM THE CHECKPOINT instead of hardcoding them. The original script
+    hardcoded d_model=64/num_heads=4/d_ff=256/num_layers=4/max_len=32, which
+    is a stale smaller config that doesn't match 12_train_final.py's actual
+    'large' architecture (d_model=192/num_heads=6/d_ff=768/num_layers=6/
+    block_size=64) -- would have thrown a shape-mismatch error loading
+    final_model.pt regardless of the tokenizer change. The checkpoint
+    already saves these fields, so reading them back is a one-line fix
+    and makes this robust to future architecture changes too.
+  - Fixed checkpoint filename: 'best_model.pt' -> matches whatever
+    12_train_final_bpe.py actually saves ('final_model_bpe.pt'), passed
+    as a CLI arg now instead of hardcoded, so it stays in sync going forward.
+  - encode/decode go through BPETokenizer (rebuilt from checkpoint['merges']
+    via BPETokenizer.from_merges()) instead of raw stoi/itos dict lookups.
+    No more "character not in vocab" warnings needed -- BPE operates on
+    UTF-8 bytes, so it can represent any character, even ones absent from
+    the training corpus (it'll just fall back to unmerged individual bytes).
 """
 import sys
 import torch
 
 exec(open('model.py').read().split("if __name__")[0])  # reuse GPT class
+from tokenizer_bpe import BPETokenizer
 
 
 def load_model(checkpoint_path, device):
     checkpoint = torch.load(checkpoint_path, map_location=device)
 
-    # Rebuild the model with the SAME architecture used at training time.
-    # These must match 07_train.py's settings exactly -- the checkpoint only
-    # stores weight VALUES, not the architecture shape, so if these numbers
-    # don't match what was trained, load_state_dict will fail with a shape
-    # mismatch error.
+    # Architecture read FROM the checkpoint -- no more hardcoded stale values.
     model = GPT(
         vocab_size=checkpoint['vocab_size'],
-        d_model=64, num_heads=4, d_ff=256, num_layers=4, max_len=32,
+        d_model=checkpoint['d_model'],
+        num_heads=checkpoint['num_heads'],
+        d_ff=checkpoint['d_ff'],
+        num_layers=checkpoint['num_layers'],
+        max_len=checkpoint['block_size'],
         dropout=0.1
     ).to(device)
     model.load_state_dict(checkpoint['model_state_dict'])
-    model.eval()  # disables dropout for generation -- we want deterministic
-                  # behavior from the network itself, with only the sampling
-                  # step (temperature/multinomial) providing randomness.
+    model.eval()
 
-    stoi = checkpoint['stoi']
-    itos = checkpoint['itos']
+    tok = BPETokenizer.from_merges(checkpoint['merges'])
 
     print(f"Loaded checkpoint from step {checkpoint['step']}, val loss {checkpoint['val_loss']:.4f}")
-    return model, stoi, itos
-
-
-def encode(text, stoi):
-    """Any character not in the training vocabulary gets silently skipped
-    with a warning -- this WILL happen if your prompt uses characters the
-    model never saw during training (e.g. a digit or symbol absent from
-    Shakespeare's text)."""
-    ids = []
-    for ch in text:
-        if ch in stoi:
-            ids.append(stoi[ch])
-        else:
-            print(f"Warning: character {ch!r} not in vocabulary, skipping.")
-    return ids
-
-
-def decode(ids, itos):
-    return ''.join(itos[i] for i in ids)
+    print(f"Architecture: d_model={checkpoint['d_model']}, num_heads={checkpoint['num_heads']}, "
+          f"d_ff={checkpoint['d_ff']}, num_layers={checkpoint['num_layers']}, "
+          f"block_size={checkpoint['block_size']}")
+    return model, tok
 
 
 if __name__ == "__main__":
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
     if len(sys.argv) < 2:
-        print("Usage: python3 08_generate.py \"your prompt\" [max_new_tokens] [temperature]")
+        print("Usage: python3 08_generate_bpe.py \"your prompt\" [max_new_tokens] [temperature] "
+              "[top_k] [top_p] [checkpoint_path]")
         sys.exit(1)
 
     prompt_text = sys.argv[1]
@@ -70,10 +65,11 @@ if __name__ == "__main__":
     temperature = float(sys.argv[3]) if len(sys.argv) > 3 else 0.8
     top_k = int(sys.argv[4]) if len(sys.argv) > 4 and int(sys.argv[4]) > 0 else None
     top_p = float(sys.argv[5]) if len(sys.argv) > 5 and float(sys.argv[5]) > 0 else None
+    checkpoint_path = sys.argv[6] if len(sys.argv) > 6 else 'final_model.pt'
 
-    model, stoi, itos = load_model('best_model.pt', device)
+    model, tok = load_model(checkpoint_path, device)
 
-    prompt_ids = encode(prompt_text, stoi)
+    prompt_ids = tok.encode(prompt_text)
     if not prompt_ids:
         print("Prompt encoded to zero tokens -- nothing to generate from.")
         sys.exit(1)
@@ -83,4 +79,4 @@ if __name__ == "__main__":
                                 top_k=top_k, top_p=top_p)
 
     print(f"\n--- Generated (temperature={temperature}, top_k={top_k}, top_p={top_p}) ---\n")
-    print(decode(generated[0].tolist(), itos))
+    print(tok.decode(generated[0].tolist()))

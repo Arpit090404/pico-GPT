@@ -1,43 +1,30 @@
 """
-The "real" model -- informed by the scaling study (09/10/11).
+12_train_final_bpe.py -- same as 12_train_final.py, but using BPE instead
+of char-level tokenization. See tokenizer_bpe.py / 08_bpe_tokenizer_notes.md
+for how BPE works and how this integrates.
 
-Architecture choice: the 'large' config (d_model=192, num_layers=6,
-num_heads=6, d_ff=768, ~2.68M params). The train-to-convergence experiment
-showed this had the best ceiling (val loss 1.9346) of all four sizes WHEN
-given enough compute -- the earlier compute-matched result that favored
-smaller models was an artifact of an undersized, arbitrarily-anchored
-compute budget, not evidence that large is worse (see
-scaling_study_3way_notes.md for the full reasoning).
-
-Two more changes vs. earlier runs:
-  - block_size doubled (32 -> 64): more context per prediction, since
-    Shakespeare's structure (meter, speaker labels, multi-line thoughts)
-    benefits from more history than a 32-char window captures.
-  - LR schedule's decay horizon is set to EXACTLY max_steps, avoiding the
-    schedule-mismatch problem that likely hurt the 'tiny' model in the
-    train-to-convergence experiment (early-stopped before its LR had
-    actually annealed).
+CHANGES vs 12_train_final.py:
+  - CharTokenizer -> BPETokenizer. BPE training takes ~100s (pure python,
+    naive O(num_merges x corpus_length) implementation -- see notes), so we
+    cache merges to disk (bpe_merges.json) and only retrain if that cache
+    is missing. Delete the file to force a retrain (e.g. after changing
+    NUM_MERGES).
+  - Checkpoint now stores 'merges' (dict, tuple keys -- torch.save/pickle
+    handles this natively, no JSON conversion needed) and 'tokenizer_type'
+    instead of 'stoi'/'itos'. vocab is NOT stored separately -- it's fully
+    reconstructible from merges alone via BPETokenizer.from_merges().
+  - Nothing else changes: same architecture, same training loop, same LR
+    schedule. This isolates the tokenizer as the only variable, so the
+    val-loss comparison against the char-level 1.6495 result is clean.
 """
 import torch
 import torch.nn.functional as F
 import math
 import time
+import os
 
-exec(open('model.py').read().split("if __name__")[0])  # reuse GPT (with top-k/top-p generate)
-
-
-class CharTokenizer:
-    def __init__(self, text):
-        chars = sorted(list(set(text)))
-        self.vocab_size = len(chars)
-        self.stoi = {ch: i for i, ch in enumerate(chars)}
-        self.itos = {i: ch for i, ch in enumerate(chars)}
-
-    def encode(self, text):
-        return [self.stoi[ch] for ch in text]
-
-    def decode(self, ids):
-        return ''.join(self.itos[i] for i in ids)
+exec(open('model.py').read().split("if __name__")[0])  # reuse GPT
+from tokenizer_bpe import BPETokenizer
 
 
 def get_batch(data, block_size, batch_size, device):
@@ -65,18 +52,33 @@ def train():
     corpus_file = sys.argv[1] if len(sys.argv) > 1 else 'shakespeare.txt'
     max_steps = int(sys.argv[2]) if len(sys.argv) > 2 else 8000
     warmup_steps = int(sys.argv[3]) if len(sys.argv) > 3 else max(100, max_steps // 20)
+    num_merges = int(sys.argv[4]) if len(sys.argv) > 4 else 500
 
     text = open(corpus_file).read()
-    tok = CharTokenizer(text)
+
+    # ---- Tokenizer: load cached merges if present, else train and cache ----
+    merges_cache_path = f'bpe_merges_{num_merges}.json'
+    if os.path.exists(merges_cache_path):
+        print(f"Loading cached BPE tokenizer from {merges_cache_path}")
+        tok = BPETokenizer.load(merges_cache_path)
+    else:
+        print(f"No cache found, training BPE with {num_merges} merges "
+              f"(this takes ~100s for the full corpus)...")
+        t0 = time.time()
+        tok = BPETokenizer.train(text, num_merges)
+        print(f"BPE training done in {time.time()-t0:.1f}s")
+        tok.save(merges_cache_path)
+        print(f"Cached to {merges_cache_path}")
+
     data = torch.tensor(tok.encode(text), dtype=torch.long)
-    print(f"Corpus length: {len(text)} chars, vocab size: {tok.vocab_size}")
+    print(f"Corpus length: {len(text)} chars -> {len(data)} tokens, vocab size: {tok.vocab_size}")
 
     n = int(0.9 * len(data))
     train_data, val_data = data[:n], data[n:]
 
-    # ---- Architecture: the 'large' config from the scaling study ----
+    # ---- Architecture: the 'large' config from the scaling study (unchanged) ----
     d_model, num_heads, d_ff, num_layers = 192, 6, 768, 6
-    block_size = 64          # doubled from earlier runs
+    block_size = 64
     batch_size = 16
     max_lr = 3e-3
     min_lr = 3e-4
@@ -139,8 +141,8 @@ def train():
                     'step': step,
                     'val_loss': best_val_loss,
                     'vocab_size': tok.vocab_size,
-                    'stoi': tok.stoi,
-                    'itos': tok.itos,
+                    'tokenizer_type': 'bpe',
+                    'merges': tok.merges,          # dict w/ tuple keys -- pickle handles this fine
                     'd_model': d_model, 'num_heads': num_heads,
                     'd_ff': d_ff, 'num_layers': num_layers,
                     'block_size': block_size,
