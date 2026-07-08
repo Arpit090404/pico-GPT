@@ -22,8 +22,8 @@ CHANGES vs 08_generate.py:
 """
 import sys
 import torch
-
-exec(open('model.py').read().split("if __name__")[0])  # reuse GPT class
+from model import GPT
+#exec(open('model.py').read().split("if __name__")[0])  # reuse GPT class
 from tokenizer_bpe import BPETokenizer
 
 
