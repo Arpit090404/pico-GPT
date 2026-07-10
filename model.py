@@ -27,6 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
+from rope import precompute_rope_freqs, apply_rope
 
 
 def scaled_dot_product_attention(Q, K, V, mask=None):
@@ -58,13 +59,19 @@ class MultiHeadAttention(nn.Module):
         b, h, s, dk = x.shape
         return x.transpose(1, 2).contiguous().view(b, s, self.d_model)
 
-    def forward(self, x, mask=None, past_kv=None, use_cache=False):
+    def forward(self,x,rope_cos,rope_sin,start_pos,mask=None,past_kv=None,use_cache=False):
         # Q always comes from ONLY the new tokens in x (could be the full
         # prompt during prefill, or a single token during incremental decode).
         Q = self.split_heads(self.W_q(x))   # (b, h, s_new, d_k)
         K = self.split_heads(self.W_k(x))
         V = self.split_heads(self.W_v(x))
+        seq_len = Q.size(2)
 
+        cos = rope_cos[start_pos:start_pos + seq_len]
+        sin = rope_sin[start_pos:start_pos + seq_len]
+
+        Q = apply_rope(Q, cos, sin)
+        K = apply_rope(K, cos, sin)
         if past_kv is not None:
             past_K, past_V = past_kv
             # concat along the sequence dimension -- this IS the cache reuse:
@@ -79,7 +86,7 @@ class MultiHeadAttention(nn.Module):
         return self.W_o(self.combine_heads(attn_output)), attn_weights, present_kv
 
 
-class PositionalEncoding(nn.Module):
+'''class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=512):
         super().__init__()
         pe = torch.zeros(max_len, d_model)
@@ -92,6 +99,7 @@ class PositionalEncoding(nn.Module):
     def forward(self, x, start_pos=0):
         seq_len = x.size(1)
         return x + self.pe[:, start_pos:start_pos + seq_len, :]
+'''
 
 
 class PositionwiseFeedForward(nn.Module):
@@ -114,8 +122,8 @@ class TransformerBlock(nn.Module):
         self.norm2 = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x, mask=None, past_kv=None, use_cache=False):
-        attn_out, attn_weights, present_kv = self.attn(self.norm1(x), mask, past_kv, use_cache)
+    def forward(self,x,rope_cos,rope_sin,start_pos,mask=None,past_kv=None,use_cache=False):
+        attn_out, attn_weights, present_kv = self.attn(self.norm1(x),rope_cos,rope_sin,start_pos,mask,past_kv,use_cache)
         x = x + self.dropout(attn_out)
         x = x + self.dropout(self.ff(self.norm2(x)))
         return x, attn_weights, present_kv
@@ -149,7 +157,15 @@ class GPT(nn.Module):
         self.max_len = max_len
 
         self.token_embedding = nn.Embedding(vocab_size, d_model)
-        self.pos_encoding = PositionalEncoding(d_model, max_len)
+        head_dim = d_model // num_heads
+
+        cos, sin = precompute_rope_freqs(
+            head_dim=head_dim,
+            max_len=max_len,
+)
+
+        self.register_buffer("rope_cos", cos)
+        self.register_buffer("rope_sin", sin)
         self.dropout = nn.Dropout(dropout)
 
         self.blocks = nn.ModuleList([
@@ -177,10 +193,9 @@ class GPT(nn.Module):
         batch_size, seq_len = idx.shape
         start_pos = past_kv_list[0][0].size(2) if past_kv_list is not None else 0
         total_len = start_pos + seq_len
-        assert total_len <= self.max_len, "sequence longer than max_len"
+        assert total_len <= self.rope_cos.size(0), "sequence exceeds precomputed RoPE length"
 
         x = self.token_embedding(idx)
-        x = self.pos_encoding(x, start_pos=start_pos)
         x = self.dropout(x)
 
         mask = causal_mask(seq_len, total_len, start_pos, idx.device)
@@ -189,7 +204,7 @@ class GPT(nn.Module):
         attn_weights_all = []
         for i, block in enumerate(self.blocks):
             past_kv = past_kv_list[i] if past_kv_list is not None else None
-            x, attn_weights, present_kv = block(x, mask, past_kv, use_cache)
+            x, attn_weights, present_kv = block(x, self.rope_cos, self.rope_sin, start_pos, mask, past_kv, use_cache)
             attn_weights_all.append(attn_weights)
             if use_cache:
                 new_past_kv_list.append(present_kv)
