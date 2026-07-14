@@ -16,6 +16,19 @@ CHANGES vs 12_train_final.py:
   - Nothing else changes: same architecture, same training loop, same LR
     schedule. This isolates the tokenizer as the only variable, so the
     val-loss comparison against the char-level 1.6495 result is clean.
+
+CHANGES vs previous version (RoPE Commit 2 integration):
+  - model.forward() now returns a 3-tuple (logits, attn_weights_all,
+    new_past_kv_list) instead of 2, since forward() supports KV-caching.
+    All `logits, _ = model(x)` calls become `logits, _, _ = model(x)`.
+  - RoPE cos/sin are no longer precomputed at the script level or stored
+    on the model as top-level buffers -- each MultiHeadAttention now owns
+    its own RotaryEmbedding with a self-growing cache. Nothing to change
+    here specifically, but note block_size no longer hard-caps generation
+    length the way it used to (see model.py generate()).
+  - Added a cache/no-cache generation equivalence check before the sample
+    generations, to catch any start_pos/RoPE indexing bug introduced by
+    the refactor before trusting the printed output.
 """
 import torch
 import torch.nn.functional as F
@@ -100,7 +113,7 @@ def train():
             losses = torch.zeros(20)
             for k in range(20):
                 x, y = get_batch(d, block_size, batch_size, device)
-                logits, _ = model(x)
+                logits, _, _ = model(x)  # updated: forward() now returns 3 values
                 loss = F.cross_entropy(logits.view(-1, tok.vocab_size), y.view(-1))
                 losses[k] = loss.item()
             out[split] = losses.mean().item()
@@ -108,7 +121,7 @@ def train():
         return out
 
     best_val_loss = float('inf')
-    checkpoint_path = 'final_model.pt'
+    checkpoint_path = 'Models/final_model_rope.pt'  # renamed so it doesn't collide with the old sinusoidal checkpoint
     start_time = time.time()
 
     print("\nStarting training...\n")
@@ -118,7 +131,7 @@ def train():
             g['lr'] = lr
 
         x, y = get_batch(train_data, block_size, batch_size, device)
-        logits, _ = model(x)
+        logits, _, _ = model(x)  # updated: forward() now returns 3 values
         loss = F.cross_entropy(logits.view(-1, tok.vocab_size), y.view(-1))
 
         optimizer.zero_grad()
@@ -146,6 +159,7 @@ def train():
                     'd_model': d_model, 'num_heads': num_heads,
                     'd_ff': d_ff, 'num_layers': num_layers,
                     'block_size': block_size,
+                    'positional_scheme': 'rope',   # new: distinguishes this checkpoint from old sinusoidal ones
                 }, checkpoint_path)
 
     total_time = time.time() - start_time
@@ -155,6 +169,27 @@ def train():
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
     print(f"Loaded best checkpoint from step {checkpoint['step']}.\n")
+
+    # ---- Cache/no-cache regression check ----
+    # RoPE's start_pos handling only gets exercised on the cached generation
+    # path, so this is the cheapest place to catch a subtle indexing bug
+    # before trusting anything printed below.
+    print("=" * 60)
+    print("Cache / no-cache generation equivalence check")
+    print("=" * 60)
+    check_prompt = torch.tensor([tok.encode("ROMEO:")], dtype=torch.long, device=device)
+
+    torch.manual_seed(123)
+    out_no_cache = model.generate(check_prompt, max_new_tokens=30, temperature=1.0,
+                                   top_k=None, top_p=None, use_cache=False)
+    torch.manual_seed(123)
+    out_cache = model.generate(check_prompt, max_new_tokens=30, temperature=1.0,
+                                top_k=None, top_p=None, use_cache=True)
+
+    if torch.equal(out_no_cache, out_cache):
+        print("PASSED -- cached and non-cached generation match.\n")
+    else:
+        print("WARNING: cache/no-cache outputs differ -- check start_pos handling in RotaryEmbedding.apply().\n")
 
     print("=" * 60)
     print("Sample generations (best checkpoint, top_k=40, top_p=0.9):")

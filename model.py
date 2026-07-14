@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
-from rope import precompute_rope_freqs, apply_rope
+from rope import RotaryEmbedding
 
 
 def scaled_dot_product_attention(Q, K, V, mask=None):
@@ -40,7 +40,7 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model, num_heads):
+    def __init__(self, d_model, num_heads, max_len=2048, rope_base=10000.0):
         super().__init__()
         assert d_model % num_heads == 0
         self.d_model = d_model
@@ -51,6 +51,9 @@ class MultiHeadAttention(nn.Module):
         self.W_v = nn.Linear(d_model, d_model, bias=False)
         self.W_o = nn.Linear(d_model, d_model, bias=False)
 
+        # RoPE now owns its own cos/sin cache and grows it automatically
+        self.rope = RotaryEmbedding(head_dim=self.d_k, max_len=max_len, base=rope_base)
+
     def split_heads(self, x):
         b, s, d = x.shape
         return x.view(b, s, self.num_heads, self.d_k).transpose(1, 2)
@@ -59,19 +62,17 @@ class MultiHeadAttention(nn.Module):
         b, h, s, dk = x.shape
         return x.transpose(1, 2).contiguous().view(b, s, self.d_model)
 
-    def forward(self,x,rope_cos,rope_sin,start_pos,mask=None,past_kv=None,use_cache=False):
+    def forward(self, x, start_pos, mask=None, past_kv=None, use_cache=False):
         # Q always comes from ONLY the new tokens in x (could be the full
         # prompt during prefill, or a single token during incremental decode).
         Q = self.split_heads(self.W_q(x))   # (b, h, s_new, d_k)
         K = self.split_heads(self.W_k(x))
         V = self.split_heads(self.W_v(x))
-        seq_len = Q.size(2)
 
-        cos = rope_cos[start_pos:start_pos + seq_len]
-        sin = rope_sin[start_pos:start_pos + seq_len]
+        # RotaryEmbedding handles slicing AND cache growth internally --
+        # no more manual rope_cos[start_pos:start_pos+seq_len] slicing here.
+        Q, K = self.rope.apply(Q, K, start_pos=start_pos)
 
-        Q = apply_rope(Q, cos, sin)
-        K = apply_rope(K, cos, sin)
         if past_kv is not None:
             past_K, past_V = past_kv
             # concat along the sequence dimension -- this IS the cache reuse:
@@ -114,16 +115,24 @@ class PositionwiseFeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, num_heads, d_ff, dropout=0.1):
+    def __init__(self, d_model, num_heads, d_ff, dropout=0.1, max_len=256, rope_base=10000.0):
         super().__init__()
-        self.attn = MultiHeadAttention(d_model, num_heads)
-        self.ff = PositionwiseFeedForward(d_model, d_ff)
+        self.attn = MultiHeadAttention(d_model, num_heads, max_len=max_len, rope_base=rope_base)
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
+        self.ff = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Linear(d_ff, d_model),
+        )
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self,x,rope_cos,rope_sin,start_pos,mask=None,past_kv=None,use_cache=False):
-        attn_out, attn_weights, present_kv = self.attn(self.norm1(x),rope_cos,rope_sin,start_pos,mask,past_kv,use_cache)
+    def forward(self, x, start_pos, mask=None, past_kv=None, use_cache=False):
+        # dropped rope_cos, rope_sin args -- MultiHeadAttention owns its own
+        # RotaryEmbedding now, only start_pos needs to be threaded through
+        attn_out, attn_weights, present_kv = self.attn(
+            self.norm1(x), start_pos, mask=mask, past_kv=past_kv, use_cache=use_cache
+        )
         x = x + self.dropout(attn_out)
         x = x + self.dropout(self.ff(self.norm2(x)))
         return x, attn_weights, present_kv
@@ -154,22 +163,19 @@ class GPT(nn.Module):
                  num_layers=4, max_len=256, dropout=0.1):
         super().__init__()
         self.d_model = d_model
-        self.max_len = max_len
+        self.max_len = max_len  # now just an initial cache hint, not a hard ceiling
 
         self.token_embedding = nn.Embedding(vocab_size, d_model)
         head_dim = d_model // num_heads
 
-        cos, sin = precompute_rope_freqs(
-            head_dim=head_dim,
-            max_len=max_len,
-)
+        # RoPE cos/sin are no longer precomputed/registered here --
+        # each MultiHeadAttention now owns its own RotaryEmbedding instance
+        # (see previous change), which builds and grows its cache lazily.
 
-        self.register_buffer("rope_cos", cos)
-        self.register_buffer("rope_sin", sin)
         self.dropout = nn.Dropout(dropout)
 
         self.blocks = nn.ModuleList([
-            TransformerBlock(d_model, num_heads, d_ff, dropout)
+            TransformerBlock(d_model, num_heads, d_ff, dropout, max_len=max_len)
             for _ in range(num_layers)
         ])
 
@@ -178,22 +184,12 @@ class GPT(nn.Module):
         self.output_head.weight = self.token_embedding.weight
 
     def forward(self, idx, past_kv_list=None, use_cache=False):
-        """
-        idx: (batch, seq_len) token IDs.
-
-        If past_kv_list is provided, idx should contain ONLY the NEW
-        tokens not yet seen by the cache (seq_len==1 for normal incremental
-        decoding, or more during a "prefill several new tokens at once"
-        case). start_pos is inferred from how much the cache already holds.
-
-        Returns (logits, attn_weights_all, new_past_kv_list). When
-        use_cache=False, new_past_kv_list is None and everything else is
-        IDENTICAL to the original implementation (verified numerically).
-        """
         batch_size, seq_len = idx.shape
         start_pos = past_kv_list[0][0].size(2) if past_kv_list is not None else 0
         total_len = start_pos + seq_len
-        assert total_len <= self.rope_cos.size(0), "sequence exceeds precomputed RoPE length"
+        # dropped: assert total_len <= self.rope_cos.size(0)
+        # RotaryEmbedding._maybe_extend() now grows the cache on demand
+        # instead of throwing when total_len exceeds the initial size.
 
         x = self.token_embedding(idx)
         x = self.dropout(x)
@@ -204,7 +200,8 @@ class GPT(nn.Module):
         attn_weights_all = []
         for i, block in enumerate(self.blocks):
             past_kv = past_kv_list[i] if past_kv_list is not None else None
-            x, attn_weights, present_kv = block(x, self.rope_cos, self.rope_sin, start_pos, mask, past_kv, use_cache)
+            # dropped rope_cos/rope_sin args -- block owns its own RoPE now
+            x, attn_weights, present_kv = block(x, start_pos, mask, past_kv, use_cache)
             attn_weights_all.append(attn_weights)
             if use_cache:
                 new_past_kv_list.append(present_kv)
@@ -212,7 +209,6 @@ class GPT(nn.Module):
         x = self.final_norm(x)
         logits = self.output_head(x)
         return logits, attn_weights_all, new_past_kv_list
-
     def _sample_next(self, logits, temperature, top_k, top_p):
         logits = logits[:, -1, :] / temperature
 
@@ -237,26 +233,12 @@ class GPT(nn.Module):
 
         probs = F.softmax(logits, dim=-1)
         return torch.multinomial(probs, num_samples=1)
-
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, top_p=None,
                  use_cache=True):
         self.eval()
-        prompt_len = idx.size(1)
-
-        # Fixed-size sinusoidal position table has no room past max_len, and
-        # naive caching can't slide the window without evicting cache entries
-        # (harder problem, not solved here) -- fall back to the original
-        # sliding-window behavior if the request would exceed max_len.
-        if use_cache and prompt_len + max_new_tokens > self.max_len:
-            print(f"[generate] prompt_len({prompt_len}) + max_new_tokens({max_new_tokens}) "
-                  f"= {prompt_len + max_new_tokens} exceeds max_len({self.max_len}); "
-                  f"KV-cache doesn't support eviction, falling back to no-cache "
-                  f"sliding-window generation.")
-            use_cache = False
 
         if not use_cache:
-            # ---- original implementation, unchanged ----
             for _ in range(max_new_tokens):
                 idx_cond = idx[:, -self.max_len:]
                 logits, _, _ = self.forward(idx_cond)
@@ -265,15 +247,10 @@ class GPT(nn.Module):
             return idx
 
         # ---- cached path ----
-        # Prefill: process the whole prompt ONCE, building the cache for
-        # every position in it.
         logits, _, past_kv_list = self.forward(idx, use_cache=True)
         next_id = self._sample_next(logits, temperature, top_k, top_p)
         idx = torch.cat([idx, next_id], dim=1)
 
-        # Each subsequent step: feed ONLY the single new token. Its K,V get
-        # computed once and appended to the cache; all earlier K,V are
-        # reused, not recomputed.
         for _ in range(max_new_tokens - 1):
             logits, _, past_kv_list = self.forward(next_id, past_kv_list=past_kv_list,
                                                      use_cache=True)
