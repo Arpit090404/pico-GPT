@@ -97,7 +97,7 @@ def train():
     min_lr = 3e-4
     eval_interval = 200
 
-    model = GPT(tok.vocab_size, d_model=d_model, num_heads=num_heads, d_ff=d_ff,
+    model = model.GPT(tok.vocab_size, d_model=d_model, num_heads=num_heads, d_ff=d_ff,
                 num_layers=num_layers, max_len=block_size, dropout=0.1).to(device)
     num_params = sum(p.numel() for p in model.parameters())
     print(f"Model parameters: {num_params:,}")
